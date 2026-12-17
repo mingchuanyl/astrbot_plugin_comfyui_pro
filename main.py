@@ -2863,6 +2863,34 @@ class ComfyUIPlugin(Star):
             )
         )
     
+    async def _get_draw_provider(self, event: AstrMessageEvent = None):
+        """取当前会话的 LLM provider，用于人物 LoRA 标签的注入前审核。"""
+        umo = getattr(event, "unified_msg_origin", None) if event is not None else None
+        try:
+            provider_getter = getattr(self.context, "get_using_provider_async", None)
+            if provider_getter:
+                return await provider_getter(umo)
+        except Exception as e:
+            logger.debug(f"[ComfyUI] 获取审核 provider 失败(async): {e}")
+        try:
+            return self.context.get_using_provider(umo)
+        except Exception as e:
+            logger.debug(f"[ComfyUI] 获取审核 provider 失败(sync): {e}")
+        return None
+
+    def _build_lora_review_request_text(self, event: AstrMessageEvent = None) -> str:
+        """本轮用户需求文本；只在上送审核时使用，最多 1200 字。"""
+        if event is None:
+            return ""
+        parts = []
+        message_text = (getattr(event, "message_str", "") or "").strip()
+        if message_text:
+            parts.append(message_text)
+        extra_text = str(event.get_extra("comfy_lora_review_text") or "").strip()
+        if extra_text and extra_text not in parts:
+            parts.append(extra_text)
+        return "\n".join(parts)[:1200]
+
     async def _send_image_async(self, event: AstrMessageEvent, prompt: str, lora_selections=None):
         """异步生成并发送图片（不阻塞文字消息发送）"""
         try:
@@ -2878,7 +2906,12 @@ class ComfyUIPlugin(Star):
                 return
 
             logger.info(f"[ComfyUI] 🎨 异步生成开始 | Prompt: {prompt[:50]}...")
-            img_data, error_msg = await self.api.generate(prompt, lora_selections=lora_selections)
+            img_data, error_msg = await self.api.generate(
+                prompt,
+                lora_selections=lora_selections,
+                provider=await self._get_draw_provider(event),
+                request_text=self._build_lora_review_request_text(event),
+            )
 
             if not img_data:
                 message = f"❌ 图片生成失败：{error_msg}"
@@ -2996,12 +3029,19 @@ class ComfyUIPlugin(Star):
 
         # 先把所有图片任务并发提交给 ComfyUI（ComfyUI 自己按队列串行跑），
         # 但发送阶段仍严格按原顺序 await，保证图文顺序不变。
+        review_provider = await self._get_draw_provider(event)
+        review_text = self._build_lora_review_request_text(event)
         gen_tasks = {}
         for group in groups:
             marker = group["marker"]
             if marker is not None:
                 gen_tasks[id(marker)] = asyncio.create_task(
-                    self._generate_image_safe(marker.prompt, marker.lora_selections)
+                    self._generate_image_safe(
+                        marker.prompt,
+                        marker.lora_selections,
+                        provider=review_provider,
+                        request_text=review_text,
+                    )
                 )
 
         try:
@@ -3074,12 +3114,17 @@ class ComfyUIPlugin(Star):
         result.chain.clear()
         logger.info(f"[ComfyUI] ✅ 多图模式发送完成")
 
-    async def _generate_image_safe(self, prompt: str, lora_selections=None):
+    async def _generate_image_safe(self, prompt: str, lora_selections=None, provider=None, request_text=""):
         """包一层异常捕获的 generate，方便并发跑。"""
         try:
             if not getattr(self, "api", None):
                 return None, "ComfyUI API 未初始化"
-            return await self.api.generate(prompt, lora_selections=lora_selections)
+            return await self.api.generate(
+                prompt,
+                lora_selections=lora_selections,
+                provider=provider,
+                request_text=request_text,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -3358,8 +3403,13 @@ Args:
 
             logger.info(f"[ComfyUI] 🎨 开始生成 | 用户: {event.get_sender_id()} | Prompt: {prompt[:50]}...")
 
-            # 调用 API
-            img_data, error_msg = await self.api.generate(prompt, lora_selections=lora_selections)
+            # 调用 API（人物 LoRA 标签会在这里按本轮需求再审核一次）
+            img_data, error_msg = await self.api.generate(
+                prompt,
+                lora_selections=lora_selections,
+                provider=await self._get_draw_provider(event),
+                request_text=self._build_lora_review_request_text(event),
+            )
 
             if not img_data:
                 logger.error(f"[ComfyUI] 生成失败: {error_msg}")
@@ -3489,6 +3539,17 @@ Args:
             return f"❌ 没找到 LoRA「{raw_name}」。当前可用的有：\n{catalog_text}"
 
         item = resolved[0]
+        logger.debug(
+            "[ComfyUI] LoRA 解析结果 | name=%s | trigger_words=%d | trigger_options=%d | "
+            "prompt_hints=%d | selected_prompt_hints=%d"
+            % (
+                item.get("display_name") or raw_name,
+                len(item.get("trigger_words") or []),
+                len(item.get("trigger_options") or []),
+                len(item.get("prompt_hints") or []),
+                len(item.get("selected_prompt_hints") or []),
+            )
+        )
         resolved_name = item.get("loader_name") or item.get("name") or raw_name
         current = [
             sel
@@ -3498,12 +3559,37 @@ Args:
         current.append(selection)
         event.set_extra("comfy_lora_selections", current)
 
-        hints = item.get("selected_prompt_hints") or []
-        hint_text = "、".join(str(h) for h in hints) if hints else "无（纯画风 lora 通常没有触发词）"
+        try:
+            is_person = self.api.is_person_lora_entry(item)
+        except Exception as item_check_error:
+            logger.warning(
+                f"[ComfyUI] is_person_lora_entry 判断失败，按非人物 LoRA 处理: "
+                f"{item_check_error.__class__.__name__}: {item_check_error}",
+                exc_info=True,
+            )
+            is_person = False
+
         applied_strength = selection.get("strength", item.get("default_strength", 1.0))
+        if is_person:
+            try:
+                trigger_tokens = self.api.get_lora_trigger_tokens(item)
+                all_tags = self.api.get_lora_candidate_tags(item)
+            except Exception:
+                trigger_tokens, all_tags = [], []
+            trigger_text = "、".join(str(t) for t in trigger_tokens) or item.get("display_name") or raw_name
+            candidate_count = max(0, len(all_tags) - len(trigger_tokens))
+            hint_text = (
+                f"固定触发词 {trigger_text}；另有 {candidate_count} 条人物描述标签，"
+                "出图前会按本轮需求筛选后注入，不会把冲突的发型/服装/袜子一起塞进去"
+            )
+        else:
+            hints = item.get("selected_prompt_hints") or item.get("prompt_hints") or item.get("trigger_options") or []
+            hint_text = "、".join(str(h) for h in hints) if hints else "无（纯画风 lora 通常没有触发词）"
+            hint_text += "，会自动注入提示词，不用手动再写"
+
         return (
             f"已启用 LoRA：{item.get('display_name') or raw_name}，强度 {applied_strength}。"
-            f"触发词：{hint_text}，会自动注入提示词，不用手动再写。"
+            f"{hint_text}。"
             f"等用户要图时直接调用 comfyui_txt2img 即可，不用自己开画。"
         )
 

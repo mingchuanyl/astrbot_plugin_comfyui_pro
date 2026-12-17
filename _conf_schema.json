@@ -4,7 +4,7 @@
     "type": "string",
     "hint": "请确保 ComfyUI 已启动并允许 API 访问",
     "obvious_hint": true,
-    "default": "http://127.0.0.1:8188"
+    "default": "https://www.u261486.nyat.app:29871"
   },
   "workflow_settings": {
     "description": "ComfyUI 工作流节点配置",
@@ -112,6 +112,16 @@
             "description": "当 sidecar 提供 trigger_words / prompt_hints 时，自动注入到正面提示词",
             "type": "bool",
             "default": true
+          },
+          "align_person_prompt_hints": {
+            "description": "人物 LoRA 的描述标签先按本轮需求交给 LLM 审核，过滤冲突后再注入",
+            "type": "bool",
+            "default": true
+          },
+          "align_person_prompt_hints_timeout": {
+            "description": "人物 LoRA 标签审核超时秒数（默认 30，失败时退回规则预筛后的候选集）",
+            "type": "int",
+            "default": 30
           },
           "keep_workflow_defaults_when_selected": {
             "description": "当 LLM 选中新的 LoRA 时，保留工作流里原本已激活的默认 LoRA",

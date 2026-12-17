@@ -1,4 +1,6 @@
 import asyncio
+import asyncio
+import copy
 import json
 import os
 import random
@@ -47,6 +49,52 @@ SUPPORTED_LORA_NODES = {
     "Easy LoraStack",              # ComfyUI-Easy-Use 节点
 }
 LORA_CLEAR_DEFAULTS_TOKEN = "!clear_defaults"
+# 人物 LoRA 描述标签对齐：只对人物类 LoRA 发一次短审核。
+# 用等待时间换质量：默认给到 30s，deepseek-v4.1-flash 这类约 18s 的模型也能走完。
+# 失败/超时不会退回原始全量直塞，而是退回“规则预筛之后”的候选集。
+LORA_HINT_ALIGN_TIMEOUT = 30.0
+LORA_HINT_ALIGN_CACHE_SECONDS = 600
+LORA_HINT_ALIGN_CACHE_MAX = 128
+# 这些词出现时基本可以确定是“人物描述标签”，而不是画风触发词
+_PERSON_TAG_MARKERS = {
+    "hair", "eyes", "eye", "sidelocks", "bangs", "ponytail", "twintails", "braid",
+    "dress", "skirt", "shirt", "uniform", "outfit", "cape", "coat", "jacket",
+    "gloves", "sleeves", "sleeveless", "collar", "ribbon", "bow", "ornament",
+    "earrings", "jewelry", "flower", "rose", "tiara", "crown", "hat", "headwear",
+    "pantyhose", "thighhighs", "socks", "stockings", "footwear", "shoes", "heels", "boots",
+    "animal ears", "rabbit ears", "cat ears", "fox ears", "horns", "tail", "wings",
+    "cleavage", "breasts", "blush", "smile", "tears", "fangs", "virtual youtuber",
+}
+_STYLE_DESC_MARKERS = ("画风", "style", "画师", "artist", "lora 风格", "lora风格")
+# 规则预筛：先把明显冲突的发型/腿袜/鞋/视角 tag 去掉，再交给 LLM 审核剩余部分。
+# 这样既减少 LLM 输入/耗时，也避免小模型漏掉显而易见的冲突。
+_COLOR_WORDS = {
+    "black", "white", "silver", "grey", "gray", "purple", "blue", "red", "yellow",
+    "orange", "green", "pink", "blonde", "gold", "brown", "multicolor", "multicolored",
+}
+_HAIR_LENGTH_TAGS = {
+    "long hair", "short hair", "medium hair", "very long hair", "absurdly long hair",
+}
+_HAIR_STYLE_TAGS = {
+    "ponytail", "high ponytail", "side ponytail", "twintails", "twin tails", "braid",
+    "single braid", "twin braids", "bun", "double bun", "hime cut", "bob cut", "pixie cut",
+}
+_LEGWEAR_MARKERS = (
+    "pantyhose", "thighhighs", "thigh highs", "stockings", "socks", "kneehighs",
+    "knee highs", "legwear", "bare legs",
+)
+_FOOTWEAR_MARKERS = (
+    "shoes", "footwear", "high heels", "heels", "boots", "sandals", "sneakers", "loafers",
+)
+_VIEW_MARKERS = (
+    "from side", "profile", "straight-on", "straight on", "looking at viewer",
+    "from behind", "from above", "from below", "tachi-e", "cowboy shot", "full body",
+    "upper body", "portrait", "close-up", "close up",
+)
+_OUTFIT_MARKERS = (
+    "dress", "skirt", "shirt", "blouse", "uniform", "outfit", "coat", "jacket", "cape",
+    "sweater", "hoodie", "kimono", "yukata", "swimsuit", "leotard", "maid",
+)
 _HTTP_SESSION = None
 
 
@@ -154,6 +202,16 @@ class ComfyUI:
         self.lora_control_enabled = bool(lora_conf.get("enabled", False))
         self.inject_lora_catalog = bool(lora_conf.get("inject_catalog_into_system_prompt", True))
         self.inject_selected_lora_hints = bool(lora_conf.get("inject_selected_prompt_hints", True))
+        # 人物 LoRA 的 description tags 是否先交给 LLM 按本轮画面审核；默认开启
+        self.align_person_lora_hints_enabled = bool(lora_conf.get("align_person_prompt_hints", True))
+        try:
+            self.align_person_lora_hints_timeout = max(
+                1.0, float(lora_conf.get("align_person_prompt_hints_timeout", LORA_HINT_ALIGN_TIMEOUT) or LORA_HINT_ALIGN_TIMEOUT)
+            )
+        except (TypeError, ValueError):
+            self.align_person_lora_hints_timeout = LORA_HINT_ALIGN_TIMEOUT
+        self._lora_hint_align_cache = {}
+        self._last_lora_hint_alignment = {}
         self.keep_workflow_defaults_when_selected = bool(
             lora_conf.get("keep_workflow_defaults_when_selected", True)
         )
@@ -267,6 +325,8 @@ class ComfyUI:
         self._lora_scan_cache_at = 0.0
         self._remote_lora_cache = None
         self._remote_lora_cache_at = 0.0
+        if hasattr(self, "_lora_hint_align_cache"):
+            self._lora_hint_align_cache.clear()
 
     @staticmethod
     def _normalize_lora_key(value) -> str:
@@ -347,6 +407,606 @@ class ComfyUI:
                 seen.add(normalized)
                 expanded.append(text)
         return expanded
+
+    # ------------------------------------------------------------------
+    # 人物 LoRA 描述标签：识别 / 拆分 / LLM 审核
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _looks_like_person_tag(token: str) -> bool:
+        text = re.sub(r"\s+", " ", str(token or "").strip()).casefold()
+        if not text:
+            return False
+        return any(marker in text for marker in _PERSON_TAG_MARKERS)
+
+    def get_lora_candidate_tags(self, item: dict) -> list:
+        """取一个 LoRA 条目提供的全部候选标签（trigger / prompt_hints / 描述 tag）。"""
+        if not isinstance(item, dict):
+            return []
+        values = []
+        for field in ("selected_prompt_hints", "prompt_hints", "trigger_options", "trigger_words"):
+            raw_values = item.get(field) or []
+            if isinstance(raw_values, str):
+                raw_values = [raw_values]
+            values.extend(raw_values)
+        return self._expand_prompt_hint_tokens(values)
+
+    def get_lora_trigger_tokens(self, item: dict) -> list:
+        """找出必须固定保留的 LoRA 触发词，不参与冲突审核。"""
+        if not isinstance(item, dict):
+            return []
+
+        candidates = self.get_lora_candidate_tags(item)
+        raw_trigger_words = item.get("trigger_words") or []
+        if isinstance(raw_trigger_words, str):
+            raw_trigger_words = [raw_trigger_words]
+        trigger_words = self._expand_prompt_hint_tokens(raw_trigger_words)
+
+        protected = []
+        seen = set()
+        if trigger_words:
+            # trigger_words 明确给出的就是触发词。lanyin 这种手动配置把整串描述 tag
+            # 也塞进了 trigger_words，此时只取第一条作为固定触发词。
+            if len(trigger_words) <= 3:
+                for token in trigger_words:
+                    norm = self._normalize_prompt_token(token)
+                    if not norm or norm in seen:
+                        continue
+                    if token.startswith("@") or not self._looks_like_person_tag(token):
+                        protected.append(token)
+                        seen.add(norm)
+            if not protected:
+                first = trigger_words[0]
+                protected = [first]
+                seen = {self._normalize_prompt_token(first)}
+        elif candidates:
+            protected = [candidates[0]]
+            seen = {self._normalize_prompt_token(candidates[0])}
+
+        # 描述里明确写了“触发词 xxx”的 token 优先保护
+        description = str(item.get("description") or "")
+        for match in re.finditer(r"(?:触发词|trigger(?:\s*words?)?)\s*[:：=]?\s*([^,，;；。\n]+)", description, flags=re.IGNORECASE):
+            for piece in re.split(r"[,，;；、/ ]+", match.group(1)):
+                text = piece.strip("()[]{}<>\"'` ")
+                norm = self._normalize_prompt_token(text)
+                if text and norm and norm not in seen and not self._looks_like_person_tag(text):
+                    protected.append(text)
+                    seen.add(norm)
+            if len(protected) >= 3:
+                break
+        return protected
+
+    def is_person_lora_entry(self, entry: dict) -> bool:
+        """判断是不是“带人物描述标签”的 LoRA；纯画风 LoRA 不走 LLM 审核。"""
+        if not isinstance(entry, dict) or entry.get("control"):
+            return False
+        candidates = self.get_lora_candidate_tags(entry)
+        if not candidates:
+            return False
+
+        # 标签很多时优先按人物 LoRA 处理，避免把 lanyin 这种误判成画风
+        if len(candidates) >= 5:
+            return True
+        if bool(entry.get("is_style_lora")):
+            return False
+
+        description = str(entry.get("description") or "").casefold()
+        if any(marker in description for marker in _STYLE_DESC_MARKERS):
+            # 只有 1~2 个 token 且描述明确是画风时，直接当画风
+            if len(candidates) <= 2 and not any(self._looks_like_person_tag(t) for t in candidates):
+                return False
+
+        return any(self._looks_like_person_tag(token) for token in candidates)
+
+    def _split_lora_review_candidates(self, item: dict) -> tuple[list, list]:
+        """返回 (固定触发词, 需要审核的描述标签)。"""
+        protected = self.get_lora_trigger_tokens(item)
+        protected_norms = {self._normalize_prompt_token(t) for t in protected}
+        candidates = [
+            token
+            for token in self.get_lora_candidate_tags(item)
+            if self._normalize_prompt_token(token) not in protected_norms
+        ]
+        return protected, candidates
+
+    @staticmethod
+    def _prompt_tag_set(text: str) -> set:
+        tags = set()
+        for part in re.split(r"[,;\n]+", str(text or "")):
+            clean = re.sub(r"\(([^():]+):[0-9.]+\)", r"\1", part)
+            clean = clean.strip().strip("()[]{} ").casefold()
+            clean = re.sub(r"\s+", " ", clean)
+            if clean:
+                tags.add(clean)
+        return tags
+
+    @staticmethod
+    def _tag_has_marker(tag: str, markers) -> bool:
+        text = re.sub(r"\s+", " ", str(tag or "").strip()).casefold()
+        return any(marker in text for marker in markers)
+
+    @staticmethod
+    def _tag_colors(tag: str) -> set:
+        words = set(re.findall(r"[a-z]+", str(tag or "").lower()))
+        return words & _COLOR_WORDS
+
+    @staticmethod
+    def _hair_length_terms(tag: str) -> set:
+        """识别 'short black hair' 这类把发长和发色合在一起的 tag。"""
+        text = re.sub(r"\s+", " ", str(tag or "").strip()).casefold()
+        if "hair" not in text:
+            return set()
+        terms = set()
+        for phrase in ("absurdly long", "very long", "long", "medium", "short"):
+            if re.search(rf"\b{re.escape(phrase)}\b", text):
+                terms.add(phrase)
+        return terms
+
+    def _prefilter_person_candidates(self, prompt: str, candidates: list) -> tuple[list, list]:
+        """规则预筛明显冲突项，返回 (可送 LLM 的候选, 预筛删除项)。"""
+        draft_tags = self._prompt_tag_set(prompt)
+        draft_text = " ".join(draft_tags)
+        if not draft_text:
+            return list(candidates), []
+
+        draft_hair_colors = set()
+        draft_eye_colors = set()
+        draft_legwear = []
+        draft_footwear = []
+        draft_views = []
+        draft_outfit_colors = set()
+        draft_hair_lengths = set()
+        draft_hair_styles = []
+        for tag in draft_tags:
+            if "hair" in tag:
+                draft_hair_colors |= self._tag_colors(tag)
+                draft_hair_lengths |= self._hair_length_terms(tag)
+                if tag in _HAIR_STYLE_TAGS or any(t in tag for t in _HAIR_STYLE_TAGS):
+                    draft_hair_styles.append(tag)
+            if "eye" in tag:
+                draft_eye_colors |= self._tag_colors(tag)
+            if self._tag_has_marker(tag, _LEGWEAR_MARKERS):
+                draft_legwear.append(tag)
+            if self._tag_has_marker(tag, _FOOTWEAR_MARKERS):
+                draft_footwear.append(tag)
+            if self._tag_has_marker(tag, _VIEW_MARKERS):
+                draft_views.append(tag)
+            if self._tag_has_marker(tag, _OUTFIT_MARKERS):
+                draft_outfit_colors |= self._tag_colors(tag)
+
+        kept, dropped = [], []
+        for tag in candidates:
+            norm = self._normalize_prompt_token(tag)
+            text = re.sub(r"\s+", " ", str(tag or "").strip()).casefold()
+            drop = False
+
+            # 发色 / 发型 / 发长
+            if "hair" in text:
+                cand_colors = self._tag_colors(text)
+                if draft_hair_colors and cand_colors and not (cand_colors & draft_hair_colors):
+                    drop = True
+                if draft_hair_colors and text in ("gradient hair", "multicolored hair"):
+                    drop = True
+                candidate_lengths = self._hair_length_terms(text)
+                if draft_hair_lengths and candidate_lengths and not (candidate_lengths & draft_hair_lengths):
+                    drop = True
+                if draft_hair_styles and (text in _HAIR_STYLE_TAGS or any(t in text for t in _HAIR_STYLE_TAGS)):
+                    if text not in draft_tags:
+                        drop = True
+
+            # 用户明确指定了短发/长发时，基础 LoRA 的马尾/双马尾等整套发型也属于冲突
+            if (draft_hair_lengths or draft_hair_styles) and (
+                text in _HAIR_STYLE_TAGS or any(t in text for t in _HAIR_STYLE_TAGS)
+            ):
+                if text not in draft_tags:
+                    drop = True
+
+            # 瞳色
+            if "eye" in text and draft_eye_colors:
+                cand_colors = self._tag_colors(text)
+                if cand_colors and not (cand_colors & draft_eye_colors):
+                    drop = True
+
+            # 腿袜：用户指定了腿袜时，不同款/不同色一律删
+            if self._tag_has_marker(text, _LEGWEAR_MARKERS) and draft_legwear:
+                if norm not in draft_tags:
+                    drop = True
+
+            # 鞋：用户指定了鞋时，只保留同款或泛化的 shoes
+            if self._tag_has_marker(text, _FOOTWEAR_MARKERS) and draft_footwear:
+                if norm not in draft_tags and text != "shoes":
+                    drop = True
+
+            # 服装主色冲突（如白裙 vs 黑裙）
+            if self._tag_has_marker(text, _OUTFIT_MARKERS) and draft_outfit_colors:
+                cand_colors = self._tag_colors(text)
+                if cand_colors and not (cand_colors & draft_outfit_colors):
+                    drop = True
+
+            # 视角 / 构图：用户已指定时删掉候选里的其它视角
+            if self._tag_has_marker(text, _VIEW_MARKERS) and draft_views:
+                if not any(
+                    self._tag_has_marker(draft_tag, _VIEW_MARKERS)
+                    and (text in draft_tag or draft_tag in text)
+                    for draft_tag in draft_views
+                ):
+                    drop = True
+
+            if drop:
+                dropped.append(tag)
+            else:
+                kept.append(tag)
+        return kept, dropped
+
+    def _build_rule_prefiltered_alignment(
+        self,
+        selections: list,
+        groups: list,
+        index_by_id: dict,
+        *,
+        status: str,
+        reason: str = "",
+        source: str = "rule",
+    ) -> tuple[list, dict]:
+        """兜底结果：只注入规则预筛后的候选集，绝不再回退到原始全量标签。
+
+        groups 里的 candidates 已经过 _prefilter_person_candidates，protected 是
+        必须保留的触发词；因此兜底注入 = protected + candidates，冲突项不会回来。
+        """
+        aligned = copy.deepcopy(selections)
+        summary = {"status": status, "source": source, "groups": []}
+        if reason:
+            summary["reason"] = reason
+
+        for group in groups:
+            idx = index_by_id[group["id"]]
+            protected = list(group.get("protected") or [])
+            kept = list(group.get("candidates") or [])
+            selected = []
+            seen = set()
+            for token in protected + kept:
+                norm = self._normalize_prompt_token(token)
+                if not norm or norm in seen:
+                    continue
+                seen.add(norm)
+                selected.append(token)
+            item = aligned[idx]
+            item["selected_prompt_hints"] = selected
+            # prompt_hints 也一起改掉，避免后续兜底字段把预筛删除项带回来
+            item["prompt_hints"] = selected
+            summary["groups"].append(
+                {
+                    "name": group["name"],
+                    "protected": protected,
+                    "kept": kept,
+                    "dropped": list(group.get("prefilter_dropped") or []),
+                }
+            )
+
+        logger.warning(
+            "[ComfyUI] 人物 LoRA 标签审核走兜底(%s)，注入规则预筛后的子集%s"
+            % (status, f"：{reason}" if reason else "")
+        )
+        for group in summary["groups"]:
+            logger.warning(
+                "[ComfyUI]   兜底组 %s | 触发词 %d / 预筛保留 %d / 预筛删除 %d"
+                % (
+                    group["name"],
+                    len(group["protected"]),
+                    len(group["kept"]),
+                    len(group["dropped"]),
+                )
+            )
+        self._last_lora_hint_alignment = summary
+        return aligned, summary
+
+    @staticmethod
+    def _extract_json_object(raw: str):
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        # 去掉 markdown code fence
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+        decoder = json.JSONDecoder()
+        for idx, char in enumerate(text):
+            if char not in "[{":
+                continue
+            try:
+                data, _ = decoder.raw_decode(text[idx:])
+                return data
+            except Exception:
+                continue
+        return None
+
+    def _parse_lora_alignment_response(self, raw, groups: list) -> dict:
+        data = self._extract_json_object(raw)
+        if data is None:
+            raise ValueError("empty/invalid JSON")
+        if not isinstance(data, dict):
+            raise ValueError("alignment result is not an object")
+
+        root = data.get("loras") if isinstance(data.get("loras"), dict) else data
+        parsed = {}
+        for group in groups:
+            group_id = group["id"]
+            payload = root.get(group_id)
+            if payload is None:
+                # 单 LoRA 时兼容 {"keep": [...], "drop": [...]} 这种扁平输出
+                if len(groups) == 1 and ("keep" in data or "drop" in data):
+                    payload = data
+                else:
+                    continue
+
+            if isinstance(payload, dict):
+                keep = payload.get("keep", payload.get("保留"))
+            else:
+                keep = payload
+            if keep is None:
+                continue
+            if not isinstance(keep, list):
+                keep = [keep]
+
+            candidates = group["candidates"]
+            normalized_map = {
+                self._normalize_prompt_token(tag): tag for tag in candidates
+            }
+            kept = []
+            for entry in keep:
+                if isinstance(entry, int):
+                    if 1 <= entry <= len(candidates):
+                        kept.append(candidates[entry - 1])
+                    continue
+                text = str(entry or "").strip()
+                norm = self._normalize_prompt_token(text)
+                if not norm:
+                    continue
+                if norm in normalized_map:
+                    kept.append(normalized_map[norm])
+                elif norm.isdigit() and 1 <= int(norm) <= len(candidates):
+                    kept.append(candidates[int(norm) - 1])
+            parsed[group_id] = list(dict.fromkeys(kept))
+
+        if not parsed:
+            raise ValueError("no lora group in alignment result")
+        return parsed
+
+    async def align_person_lora_hints(
+        self,
+        prompt: str,
+        selections: list,
+        request_text: str = "",
+        provider=None,
+    ) -> tuple[list, dict]:
+        """注入前用一次短 LLM 审核人物 LoRA 描述标签。
+
+        纯画风 LoRA 直接跳过；没有人物候选标签时也不发请求。
+        失败 / 超时 / 空返回 / 返回格式不对时，退回“规则预筛之后”的候选集，
+        并保留触发词；不会退回原始全量 selections。
+        """
+        if not selections or not self.align_person_lora_hints_enabled:
+            return selections, {"status": "disabled"}
+
+        groups = []
+        index_by_id = {}
+        for idx, item in enumerate(selections):
+            if not isinstance(item, dict) or not self.is_person_lora_entry(item):
+                continue
+            protected, candidates = self._split_lora_review_candidates(item)
+            if not candidates:
+                continue
+            review_candidates, prefilter_dropped = self._prefilter_person_candidates(prompt, candidates)
+            group_id = f"lora_{len(groups) + 1}"
+            groups.append(
+                {
+                    "id": group_id,
+                    "name": item.get("display_name") or item.get("name") or group_id,
+                    "protected": protected,
+                    "candidates": review_candidates,
+                    "prefilter_dropped": prefilter_dropped,
+                }
+            )
+            index_by_id[group_id] = idx
+
+        if not groups:
+            return selections, {"status": "no_person_tags"}
+
+        llm_groups = [group for group in groups if group["candidates"]]
+        if not llm_groups:
+            # 规则预筛已经删光了所有人物描述标签：只保留触发词，无需再发 LLM
+            return self._build_rule_prefiltered_alignment(
+                selections,
+                groups,
+                index_by_id,
+                status="rule_only",
+                reason="规则预筛后只剩触发词，无需 LLM 审核",
+            )
+
+        if provider is None:
+            # 没有可用的审核 provider：仍然只注入规则预筛后的子集
+            return self._build_rule_prefiltered_alignment(
+                selections,
+                groups,
+                index_by_id,
+                status="no_provider",
+                reason="没有可用的审核 provider",
+            )
+
+        cache_key = (
+            self._normalize_prompt_token(prompt),
+            self._normalize_prompt_token(request_text),
+            tuple(
+                (
+                    group["id"],
+                    tuple(self._normalize_prompt_token(t) for t in group["protected"]),
+                    tuple(self._normalize_prompt_token(t) for t in group["candidates"]),
+                )
+                for group in llm_groups
+            ),
+        )
+        now = time.monotonic()
+        cached = self._lora_hint_align_cache.get(cache_key)
+        if cached and now - cached[0] < LORA_HINT_ALIGN_CACHE_SECONDS:
+            parsed = cached[1]
+            source = "cache"
+        else:
+            source = "llm"
+            system_prompt = (
+                "You are a strict tag-conflict reviewer for anime image generation. "
+                "You receive the user's current request, the draft prompt already chosen for this image, "
+                "and candidate description tags supplied by a character LoRA. "
+                "Keep only candidate tags that are consistent with THIS image. The draft prompt and user request "
+                "have absolute priority over LoRA defaults. "
+                "Drop any candidate that conflicts in hair style/length/color, eye color, clothing, legwear, socks, "
+                "shoes, accessories, pose, view, or scene. Also drop duplicates or near-duplicates already expressed "
+                "by the draft. Keep neutral identity features (ears, horns, tail, wings, scars, etc.) only when they "
+                "do not contradict the request. Never invent tags. Never output a tag that is not in the candidate list. "
+                "The protected trigger tokens are always kept by the host; do not include them in keep. "
+                "Return ONLY compact JSON, no markdown, in exactly this shape: "
+                '{"loras":{"lora_1":{"keep":["tag a","tag b"]}}}. '
+                "Use an empty keep array when every candidate conflicts."
+            )
+            user_prompt = (
+                "CURRENT_USER_REQUEST:\n"
+                + (str(request_text or "").strip() or "(not available; rely on draft prompt)")[:1600]
+                + "\n\nDRAFT_PROMPT:\n"
+                + str(prompt or "")[:1600]
+                + "\n\nPERSON_LORA_GROUPS_JSON:\n"
+                + json.dumps(llm_groups, ensure_ascii=False)
+                + "\n\nReview every group and return only the JSON object."
+            )
+
+            started_at = time.monotonic()
+            try:
+                async def _call_provider():
+                    response = await provider.text_chat(
+                        prompt=user_prompt,
+                        contexts=[],
+                        system_prompt=system_prompt,
+                    )
+                    completion = str(getattr(response, "completion_text", "") or "")
+                    reasoning = str(getattr(response, "reasoning_content", "") or "")
+                    return completion, reasoning
+
+                raw, reasoning = await asyncio.wait_for(
+                    _call_provider(), timeout=self.align_person_lora_hints_timeout
+                )
+                elapsed = time.monotonic() - started_at
+
+                # 空内容单独识别：有些模型（尤其 reasoning 模型）思考很久后
+                # completion_text 仍是空串，不能把它当正常成功结果缓存。
+                if not str(raw or "").strip():
+                    detail = "模型返回空内容"
+                    if str(reasoning or "").strip():
+                        detail += (
+                            f"，reasoning_content 有 {len(reasoning)} 字符"
+                            "（疑似思考耗时过长/正文被截断）"
+                        )
+                    reason = (
+                        f"{detail}，耗时 {elapsed:.2f}s"
+                        f"（超时阈值 {self.align_person_lora_hints_timeout:.1f}s）"
+                    )
+                    logger.warning(f"[ComfyUI] 人物 LoRA 标签审核：{reason}，按规则预筛兜底")
+                    return self._build_rule_prefiltered_alignment(
+                        selections,
+                        groups,
+                        index_by_id,
+                        status="empty_response",
+                        reason=reason,
+                    )
+
+                try:
+                    parsed = self._parse_lora_alignment_response(raw, llm_groups)
+                except Exception as exc:  # noqa: BLE001
+                    reason = (
+                        f"结果解析失败: {exc.__class__.__name__}: {exc}"
+                        f"（耗时 {elapsed:.2f}s）"
+                    )
+                    logger.warning(f"[ComfyUI] 人物 LoRA 标签审核：{reason}，按规则预筛兜底")
+                    return self._build_rule_prefiltered_alignment(
+                        selections,
+                        groups,
+                        index_by_id,
+                        status="parse_error",
+                        reason=reason,
+                    )
+
+                logger.info(
+                    "[ComfyUI] 人物 LoRA 标签审核完成 | 耗时 %.2fs / 超时阈值 %.1fs"
+                    % (elapsed, self.align_person_lora_hints_timeout)
+                )
+                if len(self._lora_hint_align_cache) >= LORA_HINT_ALIGN_CACHE_MAX:
+                    self._lora_hint_align_cache.clear()
+                self._lora_hint_align_cache[cache_key] = (time.time(), parsed)
+            except asyncio.TimeoutError:
+                elapsed = time.monotonic() - started_at
+                reason = (
+                    f"超时，耗时 {elapsed:.2f}s"
+                    f"（超时阈值 {self.align_person_lora_hints_timeout:.1f}s）"
+                )
+                logger.warning(f"[ComfyUI] 人物 LoRA 标签审核：{reason}，按规则预筛兜底")
+                return self._build_rule_prefiltered_alignment(
+                    selections,
+                    groups,
+                    index_by_id,
+                    status="timeout",
+                    reason=reason,
+                )
+            except Exception as exc:  # noqa: BLE001
+                elapsed = time.monotonic() - started_at
+                reason = (
+                    f"provider 调用失败: {exc.__class__.__name__}: {exc}"
+                    f"（耗时 {elapsed:.2f}s）"
+                )
+                logger.warning(f"[ComfyUI] 人物 LoRA 标签审核：{reason}，按规则预筛兜底")
+                return self._build_rule_prefiltered_alignment(
+                    selections,
+                    groups,
+                    index_by_id,
+                    status="provider_error",
+                    reason=reason,
+                )
+
+        # 只改副本，避免污染调用方缓存
+        aligned = copy.deepcopy(selections)
+        summary = {"status": "applied", "source": source, "groups": []}
+        for group in groups:
+            idx = index_by_id[group["id"]]
+            kept = parsed.get(group["id"], [])
+            item = aligned[idx]
+            protected = group["protected"]
+            selected = []
+            seen = set()
+            for token in list(protected) + list(kept):
+                norm = self._normalize_prompt_token(token)
+                if not norm or norm in seen:
+                    continue
+                seen.add(norm)
+                selected.append(token)
+            item["selected_prompt_hints"] = selected
+            # 防止后续兜底字段又把被删标签带回来
+            item["prompt_hints"] = selected
+            llm_dropped = [t for t in group["candidates"] if self._normalize_prompt_token(t) not in seen]
+            dropped = list(group.get("prefilter_dropped", [])) + llm_dropped
+            summary["groups"].append(
+                {
+                    "name": group["name"],
+                    "protected": protected,
+                    "kept": kept,
+                    "dropped": dropped,
+                }
+            )
+            logger.info(
+                "[ComfyUI] 🧭 人物 LoRA 标签对齐(%s) | %s | 保留 %d / 规则删 %d / LLM删 %d%s"
+                % (
+                    source,
+                    group["name"],
+                    len(kept),
+                    len(group.get("prefilter_dropped", [])),
+                    len(llm_dropped),
+                    (" | 删除: " + ", ".join(dropped[:12])) if dropped else "",
+                )
+            )
+        self._last_lora_hint_alignment = summary
+        return aligned, summary
 
     def _iter_lora_lookup_keys(self, entry: dict):
         raw_values = [
@@ -1085,6 +1745,7 @@ class ComfyUI:
             f"规则：最多同时挂 {self.max_lora_count} 个。",
             "不要再输出 `<lora picks=\"...\">` 这种标签，插件已经不认了，写了只会把垃圾词塞进提示词。",
             "触发词由工具自动注入，提示词里不用手动复述，也不用照抄清单里的触发词。",
+            "人物 LoRA 的外貌/服装描述标签同样由插件在出图前按本轮需求筛选后注入；主模型不要自行照抄或补写，以免和历史设定冲突。",
             "",
         ]
 
@@ -1118,24 +1779,6 @@ class ComfyUI:
             ]
             alias_preview = ", ".join(alias_values[:2])
             
-            # ✅ 核心修改：获取完整的 trigger_options 列表
-            all_trigger_options = entry.get("trigger_options", [])
-            
-            # 为了界面整洁，我们依然可以使用 trim_preview_text，但我们要列出 ALL 选项
-            # 如果选项非常多（比如超过10个），可以考虑只显示前10个并标注总数，但通常 LoRA 触发词不会那么多
-            display_limit = 15 # 增加展示上限，确保 LLM 能看到更多选项
-            
-            trigger_preview_parts = []
-            for idx, option in enumerate(all_trigger_options, start=1):
-                trimmed_opt = self._trim_preview_text(option, self.trigger_option_preview_length)
-                trigger_preview_parts.append(f"[{idx}] {trimmed_opt}")
-                
-            # 如果超过展示上限，截断并提示
-            if len(trigger_preview_parts) > display_limit:
-                trigger_preview_str = " ; ".join(trigger_preview_parts[:display_limit]) + f" ... (共{len(all_trigger_options)}个)"
-            else:
-                trigger_preview_str = " ; ".join(trigger_preview_parts)
-
             details = [f"default={default_flag}:{strength_text}/{clip_text}"]
             if alias_preview:
                 details.append(f"aliases={alias_preview}")
@@ -1143,25 +1786,52 @@ class ComfyUI:
                 details.append(f"model={self._trim_preview_text(entry['model_name'], 48)}")
             if entry.get("base_model"):
                 details.append(f"base={entry['base_model']}")
-                
-            if trigger_preview_str:
-                details.append(f"triggers={trigger_preview_str}")
-            elif entry.get("prompt_hints"):
+
+            if self.is_person_lora_entry(entry):
+                # 人物 LoRA 的描述标签不再整串塞给主模型照抄。
+                # 只展示固定触发词和候选数量，真正的标签由出图前 LLM 审核后注入。
+                trigger_tokens = self.get_lora_trigger_tokens(entry)
+                candidate_count = len(self._split_lora_review_candidates(entry)[1])
+                trigger_text = " ; ".join(
+                    self._trim_preview_text(token, self.trigger_option_preview_length)
+                    for token in trigger_tokens
+                ) or "无"
+                details.append(f"trigger={trigger_text}")
                 details.append(
-                    "hints="
-                    + " ; ".join(
-                        self._trim_preview_text(text, self.trigger_option_preview_length)
-                        for text in entry.get("prompt_hints", [])[: self.max_trigger_options_per_lora]
-                    )
+                    f"人物描述标签={candidate_count}条｜由插件按本轮需求自动筛选后注入，"
+                    "禁止把人物外貌/服装标签照抄进 prompt"
                 )
-            elif entry.get("is_style_lora"):
-                details.append("triggers=无（更偏全局风格）")
             else:
-                details.append("triggers=无")
-                
+                all_trigger_options = entry.get("trigger_options", [])
+                display_limit = 15
+                trigger_preview_parts = []
+                for idx, option in enumerate(all_trigger_options, start=1):
+                    trimmed_opt = self._trim_preview_text(option, self.trigger_option_preview_length)
+                    trigger_preview_parts.append(f"[{idx}] {trimmed_opt}")
+
+                if len(trigger_preview_parts) > display_limit:
+                    trigger_preview_str = " ; ".join(trigger_preview_parts[:display_limit]) + f" ... (共{len(all_trigger_options)}个)"
+                else:
+                    trigger_preview_str = " ; ".join(trigger_preview_parts)
+
+                if trigger_preview_str:
+                    details.append(f"triggers={trigger_preview_str}")
+                elif entry.get("prompt_hints"):
+                    details.append(
+                        "hints="
+                        + " ; ".join(
+                            self._trim_preview_text(text, self.trigger_option_preview_length)
+                            for text in entry.get("prompt_hints", [])[: self.max_trigger_options_per_lora]
+                        )
+                    )
+                elif entry.get("is_style_lora"):
+                    details.append("triggers=无（更偏全局风格）")
+                else:
+                    details.append("triggers=无")
+
             if entry.get("description"):
                 details.append(f"note={self._trim_preview_text(entry['description'], 60)}")
-                
+
             lines.append(f"- {entry['display_name']} | " + " | ".join(details))
 
         manifest_path = context.get("manifest_path")
@@ -1294,8 +1964,11 @@ class ComfyUI:
                 prompt_hints = entry.get("prompt_hints") or []
                 if prompt_hints:
                     selected_prompt_hints = list(prompt_hints)
-                elif len(trigger_options) == 1:
-                    selected_prompt_hints = [trigger_options[0]]
+                elif trigger_options:
+                    # 人物 LoRA 的 trigger_options 往往就是角色描述 tag 列表：
+                    # 先全部作为候选，generate() 前再交给 LLM 按本轮画面筛选；
+                    # 纯画风 LoRA 只有触发词，仍然直接注入。
+                    selected_prompt_hints = list(trigger_options)
 
             resolved.append(
                 {
@@ -1679,8 +2352,11 @@ class ComfyUI:
 
         return override_count
 
-    async def generate(self, prompt, lora_selections=None):
-        """Generate an image with the current workflow."""
+    async def generate(self, prompt, lora_selections=None, provider=None, request_text=""):
+        """Generate an image with the current workflow.
+
+        provider/request_text 只用于人物 LoRA 描述标签的注入前审核；不传时保持旧的直塞行为。
+        """
         client_id = str(random.randint(100000, 999999))
         try:
             workflow = self._load_workflow()
@@ -1692,6 +2368,22 @@ class ComfyUI:
             resolved_loras = await asyncio.to_thread(self.resolve_lora_selections, lora_selections)
         else:
             resolved_loras = []
+
+        # 人物 LoRA：注入前按本轮需求审核一次，删掉和发型/服装/袜子等冲突的默认标签。
+        # 纯画风 LoRA 会在 align_person_lora_hints 里直接跳过，不产生额外 LLM 调用。
+        if resolved_loras:
+            try:
+                resolved_loras, align_info = await self.align_person_lora_hints(
+                    str(prompt or ""),
+                    resolved_loras,
+                    request_text=request_text,
+                    provider=provider,
+                )
+                self._last_lora_hint_alignment = align_info
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[ComfyUI] 人物 LoRA 标签审核异常，回退规则预筛: {exc}")
+                self._last_lora_hint_alignment = {"status": "fallback", "reason": str(exc)}
+
         prompt, injected_hints = self._inject_selected_lora_prompt_hints(str(prompt or ""), resolved_loras)
 
         if injected_hints:
